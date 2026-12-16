@@ -69,6 +69,8 @@ from PySide6.QtGui import (
     QDesktopServices,
     QFont,
     QFontDatabase,
+    QFontMetrics,
+    QFontMetricsF,
     QGuiApplication,
     QIcon,
     QLinearGradient,
@@ -85,9 +87,9 @@ from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
     QFileDialog,
-    QGraphicsDropShadowEffect,
     QHBoxLayout,
     QLabel,
+    QLayout,
     QLineEdit,
     QListWidget,
     QListWidgetItem,
@@ -97,6 +99,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QScrollArea,
     QSizePolicy,
+    QSpacerItem,
     QSpinBox,
     QSystemTrayIcon,
     QTimeEdit,
@@ -141,7 +144,10 @@ AUDIO_QUALITIES = ["128kbps", "192kbps", "320kbps"]
 LANGUAGES = {
     "fa": {
         "title": "داشبورد هوشمند دانلود از یوتیوب",
-        "subtitle": "ویدئو و موزیک یوتیوب، با صف، زمان‌بندی و دانلود همزمان",
+        # Shortened (YouTube is already in the title) so the runtime
+        # equal-width fit lands on balanced sizes: the two header
+        # lines must end at exactly the same x, neither long nor short.
+        "subtitle": "ویدئو و موزیک، صف، زمان‌بندی و دانلود همزمان",
         "auto": "هوشمند (Auto)",
         "auto_hint": "حالت هوشمند: نوع محتوا از روی لینک تشخیص داده می‌شود و بهترین کیفیت مناسب انتخاب خواهد شد.",
         "url_title": "آدرس ویدئو، موزیک یا پلی‌لیست یوتیوب",
@@ -248,7 +254,9 @@ LANGUAGES = {
     },
     "en": {
         "title": "YouTube Downloader - Dashboard",
-        "subtitle": "YouTube video & music, with queue, scheduler and parallel downloads",
+        # Shortened (YouTube is already in the title) so the runtime
+        # equal-width fit lands on balanced sizes beside the logo.
+        "subtitle": "Video & music, queue, scheduler & downloads",
         "auto": "Smart (Auto)",
         "auto_hint": "Smart mode: content type is detected from the link and a suitable quality is chosen automatically.",
         "url_title": "YouTube Video/Music/Playlist URL",
@@ -370,7 +378,7 @@ def resource_path(name):
 # Window geometry helpers (pure, unit-testable)
 # --------------------------------------------------------------------------
 
-PREFERRED_WINDOW_SIZE = (920, 820)
+PREFERRED_WINDOW_SIZE = (920, 868)
 MIN_WINDOW_SIZE = (780, 600)
 
 
@@ -427,15 +435,26 @@ def _available_rect(widget=None):
 
 
 def clamp_dialog_to_screen(dialog):
-    """Keep a dialog (and its minimum size) inside the available area."""
+    """Size a dialog to its content, clamped inside the available area.
+
+    Call again after the dialog layout is built: the size hint then
+    reflects real font metrics (Vazirmatn is taller than the old font,
+    especially on Windows), so the dialog grows instead of clipping.
+    """
     try:
         _ax, _ay, avail_w, avail_h = _available_rect(dialog)
         cap_w, cap_h = int(avail_w * 0.94), int(avail_h * 0.94)
+        hint = dialog.sizeHint()
+        # Word-wrapped notes can report an enormous single-line width;
+        # grow for taller font metrics, not for unwrapped text.
+        desired_w = max(dialog.width(), min(hint.width(), 760))
+        desired_h = max(dialog.height(), min(hint.height(), 820))
         min_size = dialog.minimumSize()
-        dialog.setMinimumSize(min(min_size.width(), cap_w),
-                              min(min_size.height(), cap_h))
+        dialog.setMinimumSize(
+            min(max(min_size.width(), min(hint.width(), 760, cap_w)), cap_w),
+            min(max(min_size.height(), min(hint.height(), 820, cap_h)), cap_h))
         width, height = clamp_window_size(
-            dialog.width(), dialog.height(), avail_w, avail_h,
+            desired_w, desired_h, avail_w, avail_h,
             min_w=dialog.minimumWidth(), min_h=dialog.minimumHeight())
         dialog.resize(width, height)
     except Exception:
@@ -498,6 +517,196 @@ def load_bundled_fonts():
                     families.append(family)
     _fonts_loaded = bool(families)
     return families
+
+
+# --------------------------------------------------------------------------
+# Anti-clipping layout helpers
+#
+# On Windows (scaled display + Vazirmatn's tall line metrics) Qt's
+# minimumSizeHint for stylesheet-padded buttons/inputs/labels can come
+# out smaller than the height the text actually needs. Layouts then
+# squeeze cards to those minimums instead of scrolling, cutting text in
+# half. The cure is explicit, generous minimum heights on every control
+# plus vertical size policies that forbid shrinking below the size hint,
+# so excess content scrolls cleanly instead of compressing.
+# --------------------------------------------------------------------------
+
+def _text_line_height(pixel_size, bold=False):
+    """Real line height of the bundled font at a stylesheet pixel size."""
+    font = QFont("Vazirmatn")
+    font.setPixelSize(pixel_size)
+    font.setBold(bold)
+    return QFontMetrics(font).height()
+
+
+# The two header lines must form a clean rectangle: same left edge
+# beside the logo AND same right edge. Equal font sizes cannot do
+# that (the subtitle has far more characters), so the title is set
+# larger/bold and the subtitle smaller, with both sizes chosen at
+# runtime from real font metrics. Measuring at runtime keeps the
+# widths equal under Windows Vazirmatn metrics and display scaling,
+# where hard-coded sizes would drift apart again.
+HEADER_TEXT_TARGET_WIDTH = 246.0
+
+
+def _header_font(family, pixel_size, bold):
+    font = QFont(family)
+    font.setFamilies([family, "Vazirmatn", "Segoe UI", "Tahoma", "sans-serif"])
+    # Logical pixels: Qt scales these with the display, and the fit
+    # measures with the same metrics the label will render with.
+    font.setPixelSize(int(pixel_size))
+    font.setBold(bold)
+    font.setStyleStrategy(QFont.PreferAntialias)
+    try:
+        font.setHintingPreference(QFont.PreferVerticalHinting)
+    except Exception:
+        pass
+    return font
+
+
+def fit_header_fonts(title, subtitle, family="Vazirmatn"):
+    """Fonts whose rendered title/subtitle widths match within ~2px.
+
+    Searches integer title/subtitle sizes (Qt stylesheets round
+    fractional px anyway), preferring a compact block near
+    HEADER_TEXT_TARGET_WIDTH with a clearly larger bold title. A
+    tiny word-spacing nudge on the shorter line absorbs the last
+    fraction of a pixel; letter-spacing is never used because it
+    would break Persian letter joining.
+    Returns (title_font, subtitle_font, (title_w, subtitle_w),
+    (title_px, subtitle_px)).
+    """
+    best = None
+    for title_px in range(15, 20):        # 15..19
+        title_font = _header_font(family, title_px, True)
+        title_w = QFontMetricsF(title_font).horizontalAdvance(title)
+        for subtitle_px in range(11, 14):  # 11..13
+            subtitle_font = _header_font(family, subtitle_px, False)
+            subtitle_w = QFontMetricsF(subtitle_font).horizontalAdvance(
+                subtitle)
+            diff = abs(title_w - subtitle_w)
+            # Word spacing can add at most ~1.5px per space to the
+            # shorter line before it starts to look stretched.
+            shorter = title if title_w < subtitle_w else subtitle
+            residual = max(0.0, diff - 1.5 * shorter.count(" "))
+            score = (
+                residual * 10.0
+                + abs((title_w + subtitle_w) / 2.0
+                      - HEADER_TEXT_TARGET_WIDTH) * 0.08
+                + abs(title_px - 17.0) * 0.35
+                + abs(subtitle_px - 12.5) * 0.35
+            )
+            if best is None or score < best[0]:
+                best = (score, title_px, subtitle_px, title_w, subtitle_w)
+    _score, title_px, subtitle_px, title_w, subtitle_w = best
+    title_font = _header_font(family, title_px, True)
+    subtitle_font = _header_font(family, subtitle_px, False)
+    # Final nudge: spread the shorter line by word spacing only.
+    for _ in range(3):
+        diff = title_w - subtitle_w
+        if abs(diff) <= 0.1:
+            break
+        if diff < 0:  # title is shorter
+            spaces = max(1, title.count(" "))
+            title_font.setWordSpacing(min(
+                1.5, title_font.wordSpacing() + (-diff) / spaces))
+            title_w = QFontMetricsF(title_font).horizontalAdvance(title)
+        else:         # subtitle is shorter
+            spaces = max(1, subtitle.count(" "))
+            subtitle_font.setWordSpacing(min(
+                1.5, subtitle_font.wordSpacing() + diff / spaces))
+            subtitle_w = QFontMetricsF(subtitle_font).horizontalAdvance(
+                subtitle)
+    return (title_font, subtitle_font, (title_w, subtitle_w),
+            (title_px, subtitle_px))
+
+
+def fit_wordwrap_label(label, width=None):
+    """Minimum height = wrapped text height at the real width.
+
+    A word-wrapped QLabel's minimumSizeHint is one line, so layouts
+    happily allocate one line for two lines of text and clip the rest
+    (preview title, hints, dialog notes). Pin the minimum to
+    heightForWidth() so the container grows / scrolls instead.
+    """
+    if not label.wordWrap() or not label.text():
+        return
+    width = width or label.width()
+    if width < 80:
+        width = 560
+    needed = label.heightForWidth(width)
+    floor = label.property("minFloor") or 0
+    if needed > 0:
+        label.setMinimumHeight(max(floor, needed + 2))
+
+
+def ensure_control_heights(root):
+    """Give every control under *root* a clipping-proof minimum height."""
+    button_heights = {
+        "DownloadButton": 48 if isinstance(root, QDialog) else 56,
+        "QualButton": 50,
+        "SegmentBtn": 48,
+        "PasteButton": 48,
+        "TopBarBtn": 44,
+        "AdvancedToggle": 42,
+        "QueueBadge": 42,
+        "CompactPause": 42,
+        "CompactStop": 42,
+    }
+    for btn in root.findChildren(QPushButton):
+        name = btn.objectName()
+        if name in ("FooterBtn", "SocialBtn"):
+            continue  # fixed-size icon-only buttons
+        btn.setMinimumHeight(max(btn.minimumHeight(),
+                                 button_heights.get(name, 44),
+                                 btn.sizeHint().height()))
+        policy = btn.sizePolicy()
+        policy.setVerticalPolicy(QSizePolicy.Fixed)
+        btn.setSizePolicy(policy)
+    for cls in (QLineEdit, QComboBox, QSpinBox, QTimeEdit):
+        for widget in root.findChildren(cls):
+            widget.setMinimumHeight(max(widget.minimumHeight(), 46,
+                                        widget.sizeHint().height()))
+            policy = widget.sizePolicy()
+            policy.setVerticalPolicy(QSizePolicy.Fixed)
+            widget.setSizePolicy(policy)
+    for check in root.findChildren(QCheckBox):
+        check.setMinimumHeight(max(check.minimumHeight(), 36,
+                                   check.sizeHint().height()))
+        policy = check.sizePolicy()
+        policy.setVerticalPolicy(QSizePolicy.Fixed)
+        check.setSizePolicy(policy)
+    label_heights = {
+        # HeaderTitle/HeaderSubtitle are sized by fit_header_fonts()
+        # at runtime; their floors derive from the fitted font below.
+        "CardTitle": 32,
+        "DialogTitle": _text_line_height(16, bold=True) + 6,
+        "PreviewTitle": _text_line_height(14, bold=True) + 4,
+    }
+    for label in root.findChildren(QLabel):
+        name = label.objectName()
+        if name in ("IconChip", "PreviewThumb"):
+            continue  # fixed-size graphics
+        if name in ("HeaderTitle", "HeaderSubtitle"):
+            # Fitted header fonts are larger than the old fixed 13px;
+            # floor from the real metrics so descenders never clip.
+            floor = math.ceil(QFontMetricsF(label.font()).height()) + 6
+        else:
+            floor = label_heights.get(name, _text_line_height(13) + 4)
+        label.setProperty("minFloor", floor)
+        label.setMinimumHeight(max(
+            label.minimumHeight(), floor,
+            0 if label.wordWrap() else label.sizeHint().height()))
+        if label.wordWrap():
+            fit_wordwrap_label(label)
+        policy = label.sizePolicy()
+        if policy.verticalPolicy() != QSizePolicy.Fixed:
+            # Mutate in place so height-for-width (word wrap) survives.
+            # Wrapped labels stay Minimum (height grows with lines);
+            # single-line labels are Fixed at their padded line height.
+            policy.setVerticalPolicy(
+                QSizePolicy.Minimum if label.wordWrap() else QSizePolicy.Fixed)
+            label.setSizePolicy(policy)
 
 
 def configure_hidpi():
@@ -1008,9 +1217,12 @@ def build_stylesheet(dark):
         QDialog, QMessageBox {{ background-color: {c['card']}; }}
         QWidget#PlainFrame {{ background-color: transparent; border: none; }}
         QLabel {{ background-color: transparent; color: {c['text']}; }}
-        #HeaderTitle {{ font-size: 19px; font-weight: bold; }}
+        /* Header font sizes are set at runtime by fit_header_fonts()
+           so both lines render at exactly the same width; a fixed
+           stylesheet size here would override that fit. */
+        #HeaderTitle {{ font-weight: bold; }}
         QWidget#MainBackground {{ background-color: transparent; }}
-        #HeaderSubtitle {{ color: {c['muted']}; font-size: 12px; }}
+        #HeaderSubtitle {{ color: {c['muted']}; }}
         #Card {{ background-color: transparent; border: none; border-radius: 16px; }}
         #IconChip {{ border-radius: 10px; }}
         #IconChip[chip="violet"] {{ background-color: {c['chip_violet']}; }}
@@ -1022,31 +1234,31 @@ def build_stylesheet(dark):
         #AutoHint {{ color: {c['muted']}; font-size: 12px; }}
         QLineEdit {{ background-color: {c['input']}; color: {c['text']};
                      border: 1px solid {c['border']}; border-radius: 10px;
-                     padding: 9px 12px; font-size: 13px;
+                     padding: 10px 12px; font-size: 13px;
                      selection-background-color: {c['accent']}; }}
         QLineEdit:focus {{ border: 1px solid {c['accent']}; }}
         QLineEdit[error="true"] {{ border: 1px solid {c['red']}; }}
         QLineEdit:read-only {{ color: {c['muted']}; }}
         QPushButton {{ background-color: {c['btn']}; color: {c['text']};
                        border: 1px solid {c['border']}; border-radius: 10px;
-                       padding: 8px 14px; font-weight: bold; }}
+                       padding: 9px 14px; font-weight: bold; }}
         QPushButton:hover {{ background-color: {c['btn_hover']}; }}
         QPushButton:pressed {{ background-color: {c['btn_pressed']}; }}
         QPushButton:disabled {{ background-color: {c['disabled_bg']};
                                 color: {c['disabled_text']}; border-color: {c['border_soft']}; }}
-        #TopBarBtn {{ border-radius: 16px; padding: 7px 12px; }}
+        #TopBarBtn {{ border-radius: 16px; padding: 9px 14px; }}
         #SocialBtn {{ border-radius: 14px; padding: 0; }}
         #AutoBtn {{ border-radius: 16px; padding: 7px 16px; color: {c['muted']}; }}
         #AutoBtn:checked {{ background-color: {c['accent']}; color: #ffffff;
                             border-color: {c['accent']}; }}
         #AutoBtn:checked:hover {{ background-color: {c['accent_hover']}; }}
-        #PasteButton {{ color: {c['accent']}; padding: 9px 14px; }}
-        #SecondaryButtonInline {{ color: {c['accent']}; font-size: 12px; padding: 8px 10px; }}
-        #ViewQueueButtonInline {{ color: {c['green']}; font-size: 12px; padding: 8px 10px; }}
+        #PasteButton {{ color: {c['accent']}; padding: 10px 14px; }}
+        #SecondaryButtonInline {{ color: {c['accent']}; font-size: 12px; padding: 9px 10px; }}
+        #ViewQueueButtonInline {{ color: {c['green']}; font-size: 12px; padding: 9px 10px; }}
         #SchedActionButtonInline {{ background-color: {c['accent_soft']};
                                     color: {c['violet_text']};
                                     border: 1px solid {c['accent']};
-                                    font-size: 12px; padding: 8px 10px; }}
+                                    font-size: 12px; padding: 9px 10px; }}
         #SchedActionButtonInline:hover {{ background-color: {c['accent']}; color: #ffffff; }}
         #SchedActionButtonInline[active="true"] {{ background-color: {c['red_soft']};
                                     color: {c['red']}; border-color: {c['red']}; }}
@@ -1055,7 +1267,7 @@ def build_stylesheet(dark):
                        font-weight: bold; font-size: 12px; }}
         QTimeEdit#InlineTime {{ background-color: {c['input']}; color: {c['text']};
                                 border: 1px solid {c['border']}; border-radius: 10px;
-                                padding: 7px 10px; font-size: 13px; font-weight: bold; }}
+                                padding: 9px 10px; font-size: 13px; font-weight: bold; }}
         QTimeEdit#InlineTime:focus {{ border: 1px solid {c['accent']}; }}
         QTimeEdit#InlineTime::up-button {{ subcontrol-origin: border;
             subcontrol-position: top right; width: 20px;
@@ -1083,7 +1295,7 @@ def build_stylesheet(dark):
                 stop:0 #ffffff, stop:0.34 #ffffff, stop:0.46 {c['accent']},
                 stop:1 {c['accent']}); }}
         QPushButton#QualButton {{ color: {c['muted']}; border-radius: 16px;
-                                  padding: 4px 6px; font-size: 12px; }}
+                                  padding: 6px 6px; font-size: 12px; }}
         QPushButton#QualButton:hover {{ color: {c['text']}; border-color: {c['accent']}; }}
         QPushButton#QualButton:checked {{ background-color: {c['accent']};
                                           color: #ffffff; border-color: {c['accent']}; }}
@@ -1116,10 +1328,10 @@ def build_stylesheet(dark):
         QListWidget#PopupQueueList::item:hover {{ background-color: {c['btn_hover']}; }}
         QListWidget#PopupQueueList::item:selected {{ background-color: {c['accent']};
                                                      color: #ffffff; }}
-        QScrollBar:vertical {{ background: transparent; width: 10px; margin: 2px; }}
-        QScrollBar::handle:vertical {{ background: {c['border']}; border-radius: 5px;
+        QScrollBar:vertical {{ background: transparent; width: 12px; margin: 2px; }}
+        QScrollBar::handle:vertical {{ background: {c['muted']}; border-radius: 6px;
                                        min-height: 30px; }}
-        QScrollBar::handle:vertical:hover {{ background: {c['muted']}; }}
+        QScrollBar::handle:vertical:hover {{ background: {c['accent']}; }}
         QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{ height: 0; }}
         QPushButton#PopupDeleteBtn {{ color: {c['red']}; border-color: {c['red']}; }}
         QPushButton#PopupDeleteBtn:hover {{ background-color: #dc2626; color: #ffffff; }}
@@ -1128,7 +1340,7 @@ def build_stylesheet(dark):
         QScrollArea#MainScroll > QWidget > QWidget {{ background: transparent; }}
         QPushButton#QueueBadge {{ border: 1px solid {c['accent']}; }}
         QPushButton#QueueBadge:hover {{ background-color: {c['accent']}; color: #ffffff; }}
-        QPushButton#SegmentBtn {{ border-radius: 16px; padding: 9px 12px; color: {c['muted']};
+        QPushButton#SegmentBtn {{ border-radius: 16px; padding: 10px 12px; color: {c['muted']};
                                   font-size: 13px; }}
         QPushButton#SegmentBtn:hover {{ color: {c['text']}; border-color: {c['accent']}; }}
         QPushButton#SegmentBtn:checked {{ background-color: {c['accent']}; color: #ffffff;
@@ -1149,11 +1361,11 @@ def build_stylesheet(dark):
         QPushButton#FooterBtn:hover {{ background-color: {c['btn_hover']}; }}
         QPushButton#AdvancedToggle {{ background-color: transparent; border: none;
                                       color: {c['text']}; font-size: 13px;
-                                      padding: 4px 2px; text-align: left; }}
+                                      padding: 6px 2px; text-align: left; }}
         QPushButton#AdvancedToggle:hover {{ color: {c['violet_text']}; }}
         QComboBox {{ background-color: {c['input']}; color: {c['text']};
                      border: 1px solid {c['border']}; border-radius: 10px;
-                     padding: 7px 12px; font-size: 13px; }}
+                     padding: 9px 12px; font-size: 13px; }}
         QComboBox:focus {{ border: 1px solid {c['accent']}; }}
         QComboBox::drop-down {{ border: none; width: 26px; }}
         QComboBox::down-arrow {{ image: none; width: 0; height: 0;
@@ -1163,7 +1375,7 @@ def build_stylesheet(dark):
             border: 1px solid {c['border']}; border-radius: 10px; padding: 4px;
             selection-background-color: {c['accent']}; selection-color: #ffffff; }}
         QCheckBox {{ color: {c['text']}; font-size: 13px; spacing: 8px;
-                     background-color: transparent; padding: 3px 2px; }}
+                     background-color: transparent; padding: 5px 2px; }}
         QCheckBox::indicator {{ width: 18px; height: 18px; border-radius: 6px;
                                 border: 2px solid {c['muted']}; background: transparent; }}
         QCheckBox::indicator:hover {{ border-color: {c['accent']}; }}
@@ -1171,7 +1383,7 @@ def build_stylesheet(dark):
                                         border-color: {c['accent']}; }}
         QSpinBox {{ background-color: {c['input']}; color: {c['text']};
                     border: 1px solid {c['border']}; border-radius: 10px;
-                    padding: 7px 10px; font-size: 13px; font-weight: bold; }}
+                    padding: 9px 10px; font-size: 13px; font-weight: bold; }}
         QSpinBox:focus {{ border: 1px solid {c['accent']}; }}
         QSpinBox::up-button, QSpinBox::down-button {{ width: 20px; border: none;
                                                       background: {c['btn']}; }}
@@ -1181,8 +1393,8 @@ def build_stylesheet(dark):
         QSpinBox::down-arrow {{ image: none; width: 0; height: 0;
             border-left: 4px solid transparent; border-right: 4px solid transparent;
             border-top: 5px solid {c['muted']}; }}
-        QPushButton#CompactPause {{ padding: 7px 14px; font-size: 12px; border-radius: 16px; }}
-        QPushButton#CompactStop {{ padding: 7px 14px; font-size: 12px; border-radius: 16px; }}
+        QPushButton#CompactPause {{ padding: 9px 14px; font-size: 12px; border-radius: 16px; }}
+        QPushButton#CompactStop {{ padding: 9px 14px; font-size: 12px; border-radius: 16px; }}
         #DialogTitle {{ font-size: 16px; font-weight: bold; }}
         #ErrorLabel {{ color: {c['red']}; font-size: 12px; font-weight: bold; }}
         QMessageBox QLabel {{ color: {c['text']}; }}
@@ -1295,16 +1507,20 @@ class GlowCard(QWidget):
         self._hover_target = 0.0
         self._timer = QTimer(self)
         self._timer.timeout.connect(self._tick)
-        shadow = QGraphicsDropShadowEffect(self)
-        shadow.setBlurRadius(26)
-        shadow.setOffset(0, 7)
-        shadow.setColor(QColor(0, 0, 0, 70))
-        self.setGraphicsEffect(shadow)
-        self._shadow = shadow
+        # NOTE: no QGraphicsDropShadowEffect here. A graphics effect on a
+        # card inside a QScrollArea clips/mis-paints children on Windows
+        # (squashed rows, black strips at the viewport edges); the hover
+        # border/glow is painted directly instead.
+        # Vertical Fixed: height is exactly the size hint, so the card's
+        # minimumSizeHint equals its size hint. With Minimum, Qt's
+        # scroll area sized the column to the (smaller) minimum hint
+        # and squeezed rows below their text height instead of
+        # scrolling -- the Windows clipping bug. Excess content now
+        # scrolls; the stretch item absorbs spare viewport height.
+        self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
 
     def set_dark(self, dark):
         self.dark = dark
-        self._shadow.setColor(QColor(0, 0, 0, 80 if dark else 38))
         self.update()
 
     def enterEvent(self, event):
@@ -1325,7 +1541,6 @@ class GlowCard(QWidget):
             self._hover = max(self._hover_target, self._hover - step)
         if self._hover == self._hover_target:
             self._timer.stop()
-        self._shadow.setBlurRadius(26 + 16 * self._hover)
         self.update()
 
     def paintEvent(self, _event):
@@ -1366,7 +1581,7 @@ class HeroLogo(QWidget):
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setFixedSize(78, 78)
+        self.setFixedSize(56, 56)
         self.dark = True
         self.state = "idle"
         self.phase = 0.0
@@ -1396,7 +1611,14 @@ class HeroLogo(QWidget):
     def paintEvent(self, _event):
         painter = QPainter(self)
         painter.setRenderHint(QPainter.Antialiasing)
-        w, h = self.width(), self.height()
+        # Draw in the original 78x78 design space, scaled down to the
+        # compact widget size so every state (play/equalizer/check/
+        # pause/error) shrinks proportionally and stays readable.
+        scale = min(self.width(), self.height()) / 78.0
+        painter.translate(self.width() / 2, self.height() / 2)
+        painter.scale(scale, scale)
+        painter.translate(-39, -39)
+        w, h = 78, 78
         center = QPointF(w / 2, h / 2)
         float_y = math.sin(self.phase * 1.6) * 2.2 if self.state == "idle" else 0.0
         pulse = 1.0 + math.sin(self.phase * 2.2) * 0.022
@@ -1698,6 +1920,8 @@ class QueueDialog(QDialog):
         layout.addLayout(buttons)
 
         self.refresh_list()
+        ensure_control_heights(self)
+        clamp_dialog_to_screen(self)
 
     def _describe(self, item):
         ln = LANGUAGES[self.current_lang]
@@ -1839,6 +2063,8 @@ class SettingsDialog(QDialog):
         buttons.addWidget(cancel_btn)
         buttons.addWidget(save_btn)
         layout.addLayout(buttons)
+        ensure_control_heights(self)
+        clamp_dialog_to_screen(self)
 
     def _save(self):
         ln = LANGUAGES[self.lang]
@@ -1912,6 +2138,8 @@ class HistoryDialog(QDialog):
         buttons.addWidget(close_btn)
         layout.addLayout(buttons)
         self.refresh()
+        ensure_control_heights(self)
+        clamp_dialog_to_screen(self)
 
     def refresh(self):
         ln = LANGUAGES[self.lang]
@@ -2041,6 +2269,8 @@ class PlaylistPickerDialog(QDialog):
         buttons.addWidget(save_btn)
         layout.addLayout(buttons)
         self._update_count()
+        ensure_control_heights(self)
+        clamp_dialog_to_screen(self)
 
     def _filter(self, text):
         text = text.strip().lower()
@@ -2351,8 +2581,12 @@ class PremiumXrayDownloader(QMainWindow):
             self._cards = []
         self._cards.append(card)
         layout = QVBoxLayout(card)
-        layout.setContentsMargins(16, 11, 16, 12)
-        layout.setSpacing(8)
+        layout.setContentsMargins(16, 10, 16, 11)
+        layout.setSpacing(7)
+        # No SetMinimumSize constraint: it pins an explicit minimum
+        # height that goes stale when panels show/hide or fonts grow.
+        # Fixed vertical policies on card + controls already make
+        # minimumSizeHint == sizeHint, so rows cannot be squeezed.
         return card, layout
 
     def _card_header(self, layout, chip="violet"):
@@ -2375,37 +2609,58 @@ class PremiumXrayDownloader(QMainWindow):
         self.main_widget = AnimatedBackground()
         self.setCentralWidget(self.main_widget)
         self.main_layout = QVBoxLayout(self.main_widget)
-        self.main_layout.setContentsMargins(24, 18, 24, 14)
-        self.main_layout.setSpacing(12)
+        self.main_layout.setContentsMargins(24, 12, 24, 10)
+        self.main_layout.setSpacing(10)
 
         # Header: title + history/settings/theme/language -------------------
         self.header_layout = QHBoxLayout()
         self.header_layout.setSpacing(8)
         self.title_container = QWidget()
         self.title_container.setObjectName("PlainFrame")
+        # Brand group is physically anchored on the left in both
+        # languages: logo left of the text even in the RTL Persian UI,
+        # so the header does not flip the logo next to the buttons.
+        self.title_container.setLayoutDirection(Qt.LeftToRight)
         hero_layout = QHBoxLayout(self.title_container)
         hero_layout.setContentsMargins(0, 0, 0, 0)
-        hero_layout.setSpacing(10)
+        hero_layout.setSpacing(8)
         self.hero_logo = HeroLogo()
         hero_layout.addWidget(self.hero_logo, 0, Qt.AlignVCenter)
         title_text = QWidget()
         title_text.setObjectName("PlainFrame")
+        self.title_text = title_text
         title_vbox = QVBoxLayout(title_text)
-        title_vbox.setContentsMargins(0, 0, 0, 0)
-        title_vbox.setSpacing(4)
+        title_vbox.setContentsMargins(0, 1, 0, 1)
+        title_vbox.setSpacing(2)
         self.title_lbl = QLabel()
         self.title_lbl.setObjectName("HeaderTitle")
+        # Both lines share the left edge beside the logo, and
+        # fit_header_fonts() sizes them (larger bold title, smaller
+        # subtitle) so their rendered widths — and therefore right
+        # edges — match exactly: neither line longer than the other.
+        # AlignAbsolute: plain AlignLeft is the *leading* edge, which
+        # is the right side for Persian and would push the text away
+        # from the logo toward the buttons.
+        self.title_lbl.setAlignment(
+            Qt.AlignAbsolute | Qt.AlignLeft | Qt.AlignVCenter)
         self.subtitle_lbl = QLabel()
         self.subtitle_lbl.setObjectName("HeaderSubtitle")
+        self.subtitle_lbl.setAlignment(
+            Qt.AlignAbsolute | Qt.AlignLeft | Qt.AlignVCenter)
         # Let the title shrink/clip at narrow widths instead of pushing
         # the top-bar buttons off-screen.
         for _lbl in (self.title_lbl, self.subtitle_lbl):
             _lbl.setMinimumWidth(0)
             _lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
         title_text.setMinimumWidth(0)
+        # Compact header: logo (56) and smaller title+subtitle, still
+        # tall enough for Vazirmatn's line metrics so descenders of
+        # the Persian subtitle are never cut at the bottom.
+        title_text.setMinimumHeight(64)
         self.title_container.setMinimumWidth(0)
+        self.title_container.setMinimumHeight(68)
         self.title_container.setSizePolicy(
-            QSizePolicy.Expanding, QSizePolicy.Preferred)
+            QSizePolicy.Expanding, QSizePolicy.Fixed)
         title_vbox.addWidget(self.title_lbl)
         title_vbox.addWidget(self.subtitle_lbl)
         hero_layout.addWidget(title_text, 0, Qt.AlignVCenter)
@@ -2437,12 +2692,18 @@ class PremiumXrayDownloader(QMainWindow):
         self.scroll_area.setObjectName("MainScroll")
         self.scroll_area.setWidgetResizable(True)
         self.scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarAlwaysOff)
+        self.scroll_area.setVerticalScrollBarPolicy(Qt.ScrollBarAsNeeded)
         self.scroll_area.setFrameShape(QScrollArea.NoFrame)
+        self.scroll_area.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         scroll_content = QWidget()
         scroll_content.setObjectName("PlainFrame")
+        # Content keeps its full minimum height; when it exceeds the
+        # viewport the area scrolls instead of compressing the cards.
+        scroll_content.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Minimum)
+        self.scroll_content = scroll_content
         column = QVBoxLayout(scroll_content)
-        column.setContentsMargins(2, 2, 10, 6)
-        column.setSpacing(12)
+        column.setContentsMargins(2, 2, 12, 4)
+        column.setSpacing(10)
         self.scroll_area.setWidget(scroll_content)
         self.main_layout.addWidget(self.scroll_area, 1)
 
@@ -2467,6 +2728,7 @@ class PremiumXrayDownloader(QMainWindow):
         # Preview panel (hidden until a valid URL is entered)
         self.preview_panel = QWidget()
         self.preview_panel.setObjectName("PlainFrame")
+        self.preview_panel.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         preview_layout = QHBoxLayout(self.preview_panel)
         preview_layout.setContentsMargins(0, 2, 0, 2)
         preview_layout.setSpacing(14)
@@ -2479,13 +2741,19 @@ class PremiumXrayDownloader(QMainWindow):
         preview_text.setSpacing(4)
         self.preview_title = QLabel()
         self.preview_title.setObjectName("PreviewTitle")
-        self.preview_title.setWordWrap(True)
+        # Single line + eliding: wrapped labels report a size
+        # hint for a narrow width and inflate/clip the panel.
+        self.preview_title.setWordWrap(False)
         self.preview_meta = QLabel()
         self.preview_meta.setObjectName("PreviewMeta")
-        self.preview_meta.setWordWrap(True)
+        # Single line + eliding: wrapped labels report a size
+        # hint for a narrow width and inflate/clip the panel.
+        self.preview_meta.setWordWrap(False)
         self.preview_status = QLabel()
         self.preview_status.setObjectName("PreviewStatus")
-        self.preview_status.setWordWrap(True)
+        # Single line + eliding: wrapped labels report a size
+        # hint for a narrow width and inflate/clip the panel.
+        self.preview_status.setWordWrap(False)
         preview_text.addWidget(self.preview_title)
         preview_text.addWidget(self.preview_meta)
         preview_text.addWidget(self.preview_status)
@@ -2530,6 +2798,7 @@ class PremiumXrayDownloader(QMainWindow):
         # Scheduler time picker: revealed only when scheduling is engaged.
         self.sched_panel = QWidget()
         self.sched_panel.setObjectName("PlainFrame")
+        self.sched_panel.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         sched_layout = QHBoxLayout(self.sched_panel)
         sched_layout.setContentsMargins(0, 0, 0, 0)
         sched_layout.setSpacing(10)
@@ -2635,6 +2904,7 @@ class PremiumXrayDownloader(QMainWindow):
             btn.setObjectName("QualButton")
             btn.setCheckable(True)
             btn.setCursor(Qt.PointingHandCursor)
+            btn.setMinimumHeight(50)
             btn.clicked.connect(lambda _c=False, v=value: self.select_quality(v, "audio"))
             a_qual_layout.addWidget(btn, 1)
             self.a_buttons[value] = btn
@@ -2664,9 +2934,10 @@ class PremiumXrayDownloader(QMainWindow):
 
         self.advanced_body = QWidget()
         self.advanced_body.setObjectName("PlainFrame")
+        self.advanced_body.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Fixed)
         adv_body_layout = QVBoxLayout(self.advanced_body)
-        adv_body_layout.setContentsMargins(0, 2, 0, 0)
-        adv_body_layout.setSpacing(10)
+        adv_body_layout.setContentsMargins(0, 4, 0, 2)
+        adv_body_layout.setSpacing(11)
 
         subs_row = QHBoxLayout()
         subs_row.setSpacing(10)
@@ -2788,12 +3059,63 @@ class PremiumXrayDownloader(QMainWindow):
         footer.addStretch()
         self.main_layout.addLayout(footer)
 
+        # Explicit minimum heights everywhere (see ensure_control_heights):
+        # without them, scaled Windows displays squeeze rows and clip text.
+        ensure_control_heights(self.main_widget)
+
         for btn in (self.pause_btn, self.stop_btn):
             btn.installEventFilter(self)
 
 
+    def _fit_header_text(self):
+        """Size title/subtitle fonts so both lines are equally wide.
+
+        Runs on init, language change and theme change; measuring
+        with the live font metrics keeps the right edges aligned on
+        Windows/scaled displays too, not just on this machine.
+        """
+        title = getattr(self, "_header_title_text", "")
+        subtitle = getattr(self, "_header_subtitle_text", "")
+        if not title or not subtitle or not hasattr(self, "title_lbl"):
+            return
+        family = QApplication.font().family() or "Vazirmatn"
+        title_font, subtitle_font, widths, sizes = fit_header_fonts(
+            title, subtitle, family=family)
+        for label, font, px in ((self.title_lbl, title_font, sizes[0]),
+                                (self.subtitle_lbl, subtitle_font, sizes[1])):
+            label.setFont(font)
+            # The global QWidget stylesheet rule sets font-size: 13px
+            # and would override setFont(); a per-label stylesheet
+            # size wins over it (word spacing from the font survives).
+            label.setStyleSheet(f"font-size: {px}px;")
+        self._header_text_widths = widths
+        self._header_text_sizes = sizes
+        # Minimum heights from the fitted metrics (+ breathing room)
+        # so the larger title's descenders are never clipped.
+        heights = []
+        for label, font in ((self.title_lbl, title_font),
+                            (self.subtitle_lbl, subtitle_font)):
+            height = math.ceil(QFontMetricsF(font).height()) + 6
+            label.setMinimumHeight(height)
+            heights.append(height)
+        # vbox margins (1+1) + spacing (2) around the two lines.
+        text_height = sum(heights) + 4
+        self.title_text.setMinimumHeight(text_height)
+        self.title_container.setMinimumHeight(max(68, text_height))
+        for widget in (self.title_lbl, self.subtitle_lbl,
+                       self.title_text, self.title_container):
+            widget.updateGeometry()
+
     def apply_styles(self):
         self.setStyleSheet(build_stylesheet(self.is_dark_mode))
+        if hasattr(self, "main_widget"):
+            ensure_control_heights(self.main_widget)
+            self._fit_header_text()
+            self._fit_wrapped_labels()
+            for card in getattr(self, "_cards", []):
+                card.updateGeometry()
+            if hasattr(self, "scroll_content"):
+                self.scroll_content.updateGeometry()
         for widget in (self.main_widget, self.hero_logo, self.equalizer,
                        self.progress_bar):
             widget.set_dark(self.is_dark_mode)
@@ -2839,17 +3161,11 @@ class PremiumXrayDownloader(QMainWindow):
         self.url_entry.style().polish(self.url_entry)
 
     def _pop_queue_badge(self):
-        effect = QGraphicsDropShadowEffect(self.queue_badge)
-        effect.setOffset(0, 0)
-        effect.setColor(QColor(124, 108, 255, 220))
-        self.queue_badge.setGraphicsEffect(effect)
-        anim = QPropertyAnimation(effect, b"blurRadius", self)
-        anim.setDuration(650)
-        anim.setKeyValueAt(0.0, 0.0)
-        anim.setKeyValueAt(0.35, 26.0)
-        anim.setKeyValueAt(1.0, 0.0)
-        anim.finished.connect(lambda: self.queue_badge.setGraphicsEffect(None))
-        anim.start(QPropertyAnimation.DeleteWhenStopped)
+        # Brief accent flash. (Was a QGraphicsDropShadowEffect glow;
+        # graphics effects inside the scroll area clip on Windows.)
+        self.queue_badge.setStyleSheet(
+            "border: 2px solid #7c6cff; color: #7c6cff;")
+        QTimer.singleShot(650, lambda: self.queue_badge.setStyleSheet(""))
 
     def eventFilter(self, watched, event):
         # Action-button icons turn white on hover (button fills with colour).
@@ -2915,8 +3231,12 @@ class PremiumXrayDownloader(QMainWindow):
             Qt.RightToLeft if self.current_lang == "fa" else Qt.LeftToRight
         )
         self.setWindowTitle(ln["title"])
+        self._header_title_text = ln["title"]
+        self._header_subtitle_text = ln["subtitle"]
         self.title_lbl.setText(ln["title"])
         self.subtitle_lbl.setText(ln["subtitle"])
+        self.title_lbl.setToolTip(ln["title"])
+        self.subtitle_lbl.setToolTip(ln["subtitle"])
         self.lang_btn.setText("فارسی" if self.current_lang == "en" else "English")
         self.history_btn.setText(ln["history"])
         self.settings_btn.setText(ln["settings"])
@@ -2966,12 +3286,23 @@ class PremiumXrayDownloader(QMainWindow):
             self.header_layout.takeAt(0)
         # Title container takes the stretch (its labels clip gracefully
         # at narrow widths) so the buttons never get pushed off-screen.
+        # Fixed breathing gap (>=24px with layout spacing) between the
+        # compact title/logo group and the language button, both ways.
+        header_gap = QSpacerItem(20, 1, QSizePolicy.Fixed, QSizePolicy.Minimum)
         if self.current_lang == "fa":
             self.header_layout.addLayout(self.controls_layout)
+            self.header_layout.addItem(header_gap)
             self.header_layout.addWidget(self.title_container, 1)
         else:
             self.header_layout.addWidget(self.title_container, 1)
+            self.header_layout.addItem(header_gap)
             self.header_layout.addLayout(self.controls_layout)
+        # Header widgets only join the main tree here, so (re)apply the
+        # anti-clipping minimum heights now that they are reachable.
+        ensure_control_heights(self.main_widget)
+        # Equal-width header lines for the new language's strings.
+        self._fit_header_text()
+        self._fit_wrapped_labels()
         self.refresh_icons()
 
     def _refresh_quality_labels(self):
@@ -3006,14 +3337,9 @@ class PremiumXrayDownloader(QMainWindow):
         buttons = self.v_buttons if mode == "video" else self.a_buttons
         for btn_value, btn in buttons.items():
             btn.setChecked(btn_value == value)
-            if btn_value == value:
-                glow = QGraphicsDropShadowEffect(btn)
-                glow.setOffset(0, 3)
-                glow.setBlurRadius(18)
-                glow.setColor(QColor(124, 108, 255, 165))
-                btn.setGraphicsEffect(glow)
-            else:
-                btn.setGraphicsEffect(None)
+            # No QGraphicsDropShadowEffect glow: graphics effects inside
+            # the scroll area clip/mis-paint on Windows. The checked
+            # stylesheet state already highlights the selection.
         if mode == "video":
             self.selected_video = value
         else:
@@ -3040,6 +3366,10 @@ class PremiumXrayDownloader(QMainWindow):
     def _toggle_advanced(self, checked):
         self.advanced_open = checked
         self.advanced_body.setVisible(checked)
+        # Collapsed = header only (no empty strip); expanded = full body.
+        # Force the card/scroll content to recompute their minimums.
+        self.advanced_card.updateGeometry()
+        self.scroll_content.updateGeometry()
         self._save_settings()
 
     def _on_subtitle_changed(self, _index):
@@ -3196,7 +3526,11 @@ class PremiumXrayDownloader(QMainWindow):
         self.preview_url = preview["url"]
         self.preview_panel.show()
         self.preview_status.clear()
-        self.preview_title.setText(preview.get("title") or "")
+        full_title = preview.get("title") or ""
+        self.preview_title.setToolTip(full_title)
+        self.preview_title.setText(
+            self.preview_title.fontMetrics().elidedText(
+                full_title, Qt.ElideRight, 640))
         meta_parts = []
         if preview.get("channel"):
             meta_parts.append(preview["channel"])
@@ -3207,7 +3541,11 @@ class PremiumXrayDownloader(QMainWindow):
                 meta_parts.append(format_duration(preview["duration"]))
             if preview.get("view_count") is not None:
                 meta_parts.append(ln["views"].format(format_count(preview["view_count"])))
-        self.preview_meta.setText("  ·  ".join(meta_parts))
+        meta_text = "  ·  ".join(meta_parts)
+        self.preview_meta.setToolTip(meta_text)
+        self.preview_meta.setText(
+            self.preview_meta.fontMetrics().elidedText(
+                meta_text, Qt.ElideRight, 640))
         thumbnail_bytes = preview.get("thumbnail_bytes") or b""
         if thumbnail_bytes:
             pixmap = QPixmap()
@@ -3229,6 +3567,9 @@ class PremiumXrayDownloader(QMainWindow):
             self.playlist_selected = []
             self.items_selected_lbl.clear()
         self._apply_quality_availability(preview)
+        self._fit_wrapped_labels()
+        self.url_card.updateGeometry()
+        self.scroll_content.updateGeometry()
 
     def _apply_quality_availability(self, preview):
         qualities = preview.get("qualities") or {}
@@ -3365,11 +3706,17 @@ class PremiumXrayDownloader(QMainWindow):
         self._sched_panel_open = open_panel
         if open_panel:
             self.sched_panel.show()
+            # Animate to the panel's real size hint (font-dependent),
+            # then release the cap entirely so nothing can clip later.
+            target = max(self.sched_panel.sizeHint().height(),
+                         self.time_edit.minimumHeight(), 48)
             anim = QPropertyAnimation(self.sched_panel, b"maximumHeight", self)
             anim.setDuration(240)
             anim.setStartValue(0)
-            anim.setEndValue(56)
+            anim.setEndValue(target)
             anim.setEasingCurve(QEasingCurve.OutCubic)
+            anim.finished.connect(
+                lambda: self.sched_panel.setMaximumHeight(16777215))
             anim.start(QPropertyAnimation.DeleteWhenStopped)
         else:
             self.sched_panel.setMaximumHeight(0)
@@ -3721,6 +4068,38 @@ class PremiumXrayDownloader(QMainWindow):
         self.percent_label.setText("0%")
         if not self.is_scheduler_running:
             self.speed_label.setText(ln["ready"])
+
+    def _fit_wrapped_labels(self):
+        """Re-pin word-wrapped labels to their wrapped height."""
+        try:
+            preview_w = max(240, self.url_card.width() - 32
+                            - (168 if self.preview_thumb.isVisible() else 0))
+            for label in (self.preview_title, self.preview_meta,
+                          self.preview_status):
+                fit_wordwrap_label(label, preview_w)
+            fit_wordwrap_label(self.auto_hint_lbl,
+                               max(240, self.mode_card.width() - 32))
+            fit_wordwrap_label(self.trim_note_lbl,
+                               max(240, self.advanced_card.width() - 32))
+            fit_wordwrap_label(self.speed_label)
+        except Exception:
+            pass
+
+    def _elide_header(self):
+        # Narrow window: ellipsis instead of glyphs cut at the edge.
+        for label, full in (
+                (getattr(self, "title_lbl", None),
+                 getattr(self, "_header_title_text", "")),
+                (getattr(self, "subtitle_lbl", None),
+                 getattr(self, "_header_subtitle_text", ""))):
+            if label is not None and full and label.width() > 60:
+                label.setText(label.fontMetrics().elidedText(
+                    full, Qt.ElideRight, label.width() - 4))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        self._fit_wrapped_labels()
+        self._elide_header()
 
     def closeEvent(self, event):
         if self.active_items or self.is_scheduler_running:
