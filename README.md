@@ -9,7 +9,7 @@
 
 ---
 
-<img width="1056" height="867" alt="Screenshot 2026-07-03 040314" src="https://github.com/user-attachments/assets/a2bf80d1-946c-4a6c-a23b-0790577f3472" />
+<img width="920" alt="رابط کاربری جدید یوتیوب دانلودر" src="assets/demo.gif" />
 
 ---
 
