@@ -20,17 +20,30 @@ from datetime import datetime, timedelta
 from urllib.parse import parse_qs, urlparse
 
 # --- Hide the console window on Windows and set a stable taskbar identity ---
-if sys.platform.startswith("win"):
-    import ctypes
+APP_USER_MODEL_ID = "AbadanVpn.YouTubeDownloader.1"
 
-    _kernel32 = ctypes.WinDLL("kernel32")
-    _user32 = ctypes.WinDLL("user32")
-    _hwnd = _kernel32.GetConsoleWindow()
-    if _hwnd:
-        _user32.ShowWindow(_hwnd, 0)
-    ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
-        "mycompany.youtubedownloader.xray.v1"
-    )
+
+def _set_windows_taskbar_identity():
+    """Stable AppUserModelID so Windows groups the taskbar button and
+    shows our window icon instead of a generic/blank one."""
+    if not sys.platform.startswith("win"):
+        return False
+    try:
+        import ctypes
+
+        kernel32 = ctypes.WinDLL("kernel32")
+        user32 = ctypes.WinDLL("user32")
+        hwnd = kernel32.GetConsoleWindow()
+        if hwnd:
+            user32.ShowWindow(hwnd, 0)
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(
+            APP_USER_MODEL_ID)
+        return True
+    except Exception:
+        return False  # taskbar identity is cosmetic; never block startup
+
+
+_set_windows_taskbar_identity()
 
 from PySide6.QtCore import (
     QByteArray,
@@ -39,6 +52,7 @@ from PySide6.QtCore import (
     QPoint,
     QPointF,
     QPropertyAnimation,
+    QRect,
     QRectF,
     QSettings,
     QSize,
@@ -55,6 +69,7 @@ from PySide6.QtGui import (
     QDesktopServices,
     QFont,
     QFontDatabase,
+    QGuiApplication,
     QIcon,
     QLinearGradient,
     QPainter,
@@ -81,6 +96,7 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QSpinBox,
     QSystemTrayIcon,
     QTimeEdit,
@@ -348,6 +364,154 @@ def resource_path(name):
     """Path of a bundled resource, in dev and under PyInstaller onefile."""
     base = getattr(sys, "_MEIPASS", None) or os.path.dirname(os.path.abspath(__file__))
     return os.path.join(base, name)
+
+
+# --------------------------------------------------------------------------
+# Window geometry helpers (pure, unit-testable)
+# --------------------------------------------------------------------------
+
+PREFERRED_WINDOW_SIZE = (920, 820)
+MIN_WINDOW_SIZE = (780, 600)
+
+
+def clamp_window_size(preferred_w, preferred_h, avail_w, avail_h,
+                      min_w=MIN_WINDOW_SIZE[0], min_h=MIN_WINDOW_SIZE[1],
+                      fraction=0.94):
+    """Largest size <= preferred that fits the *available* screen area
+    (taskbar excluded), honouring the minimum unless the screen itself
+    is smaller than that."""
+    cap_w = max(1, int(avail_w * fraction))
+    cap_h = max(1, int(avail_h * fraction))
+    width = min(preferred_w, cap_w)
+    height = min(preferred_h, cap_h)
+    # Honour the minimum when the screen can physically fit it, even if
+    # that exceeds the 94% cap (otherwise Qt forces the minimum anyway
+    # and the window slides off-centre / under the taskbar).
+    if avail_w >= min_w:
+        width = max(width, min_w)
+    if avail_h >= min_h:
+        height = max(height, min_h)
+    return width, height
+
+
+def clamp_rect_to_available(x, y, width, height, avail):
+    """Clamp a (x, y, w, h) rect fully inside avail=(ax, ay, aw, ah)."""
+    ax, ay, aw, ah = avail
+    width = max(1, min(width, aw))
+    height = max(1, min(height, ah))
+    x = min(max(x, ax), ax + aw - width)
+    y = min(max(y, ay), ay + ah - height)
+    return x, y, width, height
+
+
+def centered_rect(width, height, avail):
+    ax, ay, aw, ah = avail
+    return (ax + max(0, (aw - width) // 2),
+            ay + max(0, (ah - height) // 2), width, height)
+
+
+def _available_rect(widget=None):
+    """availableGeometry() (excludes taskbar) as a plain tuple."""
+    screen = None
+    if widget is not None:
+        try:
+            screen = widget.screen()
+        except Exception:
+            screen = None
+    if screen is None:
+        screen = QGuiApplication.primaryScreen()
+    if screen is None:
+        return (0, 0, 1280, 800)
+    geo = screen.availableGeometry()
+    return (geo.x(), geo.y(), geo.width(), geo.height())
+
+
+def clamp_dialog_to_screen(dialog):
+    """Keep a dialog (and its minimum size) inside the available area."""
+    try:
+        _ax, _ay, avail_w, avail_h = _available_rect(dialog)
+        cap_w, cap_h = int(avail_w * 0.94), int(avail_h * 0.94)
+        min_size = dialog.minimumSize()
+        dialog.setMinimumSize(min(min_size.width(), cap_w),
+                              min(min_size.height(), cap_h))
+        width, height = clamp_window_size(
+            dialog.width(), dialog.height(), avail_w, avail_h,
+            min_w=dialog.minimumWidth(), min_h=dialog.minimumHeight())
+        dialog.resize(width, height)
+    except Exception:
+        pass  # sizing polish must never break opening a dialog
+
+
+# --------------------------------------------------------------------------
+# App icon + bundled fonts + HiDPI
+# --------------------------------------------------------------------------
+
+ICON_SIZES = (16, 24, 32, 48, 64, 128, 256)
+_app_icon_cache = None
+
+
+def app_icon():
+    """Multi-size window/taskbar/tray icon from assets/app_icon.png.
+
+    A single small glyph renders as a near-invisible smudge on the
+    Windows taskbar; supplying every size lets Windows pick a crisp one.
+    """
+    global _app_icon_cache
+    if _app_icon_cache is not None:
+        return _app_icon_cache
+    icon = QIcon()
+    path = resource_path(os.path.join("assets", "app_icon.png"))
+    if os.path.isfile(path):
+        source = QPixmap(path)
+        if not source.isNull():
+            for size in ICON_SIZES:
+                icon.addPixmap(source.scaled(
+                    size, size, Qt.KeepAspectRatio, Qt.SmoothTransformation))
+    if icon.isNull():  # dev fallback if the asset is missing
+        icon = svg_icon(icons.YOUTUBE_SVG, "#7c6cff", 64)
+    _app_icon_cache = icon
+    return icon
+
+
+FONT_FILES = ("Vazirmatn-Regular.ttf", "Vazirmatn-Medium.ttf",
+              "Vazirmatn-SemiBold.ttf", "Vazirmatn-Bold.ttf")
+_fonts_loaded = False
+
+
+def load_bundled_fonts():
+    """Register every bundled Vazirmatn weight; return family names.
+
+    Real Medium/SemiBold/Bold faces matter: with a Regular-only font Qt
+    synthesizes fake bold, which looks smeared/pixelated, especially for
+    Persian script.
+    """
+    global _fonts_loaded
+    families = []
+    for name in FONT_FILES:
+        path = resource_path(os.path.join("assets", "fonts", name))
+        if not os.path.isfile(path):
+            continue
+        font_id = QFontDatabase.addApplicationFont(path)
+        if font_id >= 0:
+            for family in QFontDatabase.applicationFontFamilies(font_id):
+                if family not in families:
+                    families.append(family)
+    _fonts_loaded = bool(families)
+    return families
+
+
+def configure_hidpi():
+    """Crisp rendering on scaled Windows displays; call before QApplication."""
+    try:
+        QGuiApplication.setHighDpiScaleFactorRoundingPolicy(
+            Qt.HighDpiScaleFactorRoundingPolicy.PassThrough)
+    except Exception:
+        pass
+    try:
+        if hasattr(Qt, "AA_UseHighDpiPixmaps"):
+            QApplication.setAttribute(Qt.AA_UseHighDpiPixmaps, True)
+    except Exception:
+        pass
 
 
 def find_ffmpeg_dir():
@@ -839,12 +1003,12 @@ def build_stylesheet(dark):
         )
     return f"""
         QWidget {{ color: {c['text']};
-                   font-family: 'IRANSansMobile', 'Segoe UI', sans-serif; font-size: 13px; }}
+                   font-family: 'Vazirmatn', 'Segoe UI', Tahoma, sans-serif; font-size: 13px; }}
         QMainWindow {{ background-color: {c['bg']}; }}
         QDialog, QMessageBox {{ background-color: {c['card']}; }}
         QWidget#PlainFrame {{ background-color: transparent; border: none; }}
         QLabel {{ background-color: transparent; color: {c['text']}; }}
-        #HeaderTitle {{ font-size: 21px; font-weight: bold; }}
+        #HeaderTitle {{ font-size: 19px; font-weight: bold; }}
         QWidget#MainBackground {{ background-color: transparent; }}
         #HeaderSubtitle {{ color: {c['muted']}; font-size: 12px; }}
         #Card {{ background-color: transparent; border: none; border-radius: 16px; }}
@@ -870,7 +1034,7 @@ def build_stylesheet(dark):
         QPushButton:pressed {{ background-color: {c['btn_pressed']}; }}
         QPushButton:disabled {{ background-color: {c['disabled_bg']};
                                 color: {c['disabled_text']}; border-color: {c['border_soft']}; }}
-        #TopBarBtn {{ border-radius: 16px; padding: 7px 16px; }}
+        #TopBarBtn {{ border-radius: 16px; padding: 7px 12px; }}
         #SocialBtn {{ border-radius: 14px; padding: 0; }}
         #AutoBtn {{ border-radius: 16px; padding: 7px 16px; color: {c['muted']}; }}
         #AutoBtn:checked {{ background-color: {c['accent']}; color: #ffffff;
@@ -1497,6 +1661,7 @@ class QueueDialog(QDialog):
         self.setWindowTitle(ln["queue_title"])
         self.setMinimumSize(560, 420)
         self.resize(600, 440)
+        clamp_dialog_to_screen(self)
         self.setLayoutDirection(
             Qt.RightToLeft if current_lang == "fa" else Qt.LeftToRight
         )
@@ -1597,6 +1762,8 @@ class SettingsDialog(QDialog):
         ln = LANGUAGES[lang]
         self.setWindowTitle(ln["settings_title"])
         self.setMinimumSize(560, 520)
+        self.resize(600, 560)
+        clamp_dialog_to_screen(self)
         self.setLayoutDirection(Qt.RightToLeft if lang == "fa" else Qt.LeftToRight)
         self.setStyleSheet(build_stylesheet(dark))
 
@@ -1707,6 +1874,7 @@ class HistoryDialog(QDialog):
         self.setWindowTitle(ln["history_title"])
         self.setMinimumSize(620, 460)
         self.resize(660, 500)
+        clamp_dialog_to_screen(self)
         self.setLayoutDirection(Qt.RightToLeft if lang == "fa" else Qt.LeftToRight)
         self.setStyleSheet(build_stylesheet(dark))
 
@@ -1814,6 +1982,7 @@ class PlaylistPickerDialog(QDialog):
         self.setWindowTitle(ln["playlist_picker_title"])
         self.setMinimumSize(580, 520)
         self.resize(620, 560)
+        clamp_dialog_to_screen(self)
         self.setLayoutDirection(Qt.RightToLeft if lang == "fa" else Qt.LeftToRight)
         self.setStyleSheet(build_stylesheet(dark))
 
@@ -1991,15 +2160,15 @@ class PremiumXrayDownloader(QMainWindow):
         self._preview_loading_timer.setInterval(350)
         self._preview_loading_timer.timeout.connect(self._tick_preview_loading)
 
-        self.resize(960, 940)
-        self.setMinimumSize(860, 760)
+        self.setMinimumSize(*MIN_WINDOW_SIZE)
         self.apply_system_font()
-        self.setWindowIcon(svg_icon(icons.YOUTUBE_SVG, "#ff0000", 32))
+        self.setWindowIcon(app_icon())
         self.setup_ui()
         self.apply_styles()
         self.update_language_ui()
         self.set_mode(self.mode_value, save=False)
         self.update_badge()
+        self._restore_window_geometry()
 
     # -- persistence ---------------------------------------------------------
 
@@ -2073,6 +2242,56 @@ class PremiumXrayDownloader(QMainWindow):
         s.setValue("speed_limit_kbps", self.app_settings.get("speed_limit_kbps", 0))
         s.sync()
 
+    # -- window geometry ---------------------------------------------------
+    # The window must open fully inside the *available* area (screen minus
+    # taskbar). The old fixed 960x940 slid under the taskbar on 1080p and
+    # scaled displays, so size/position are now derived from
+    # availableGeometry() and the saved geometry is clamped on restore.
+
+    def _restore_window_geometry(self):
+        avail = _available_rect(self)
+        # Never let the minimum itself exceed the available area.
+        self.setMinimumSize(min(MIN_WINDOW_SIZE[0], avail[2]),
+                            min(MIN_WINDOW_SIZE[1], avail[3]))
+        saved = self.settings.value("window/geometry")
+        restored = False
+        if saved is not None:
+            try:
+                restored = bool(self.restoreGeometry(saved))
+            except Exception:
+                restored = False
+        if restored:
+            # Screen containing the restored centre, else primary; then
+            # clamp fully inside that screen's available area (handles
+            # resolution / taskbar / monitor changes since last run).
+            centre = self.geometry().center()
+            screen = QGuiApplication.screenAt(centre)
+            if screen is not None:
+                geo = screen.availableGeometry()
+                avail = (geo.x(), geo.y(), geo.width(), geo.height())
+            x, y, width, height = clamp_rect_to_available(
+                self.x(), self.y(), self.width(), self.height(), avail)
+            width, height = clamp_window_size(
+                width, height, avail[2], avail[3])
+            x, y, width, height = clamp_rect_to_available(
+                x, y, width, height, avail)
+            self.setGeometry(x, y, width, height)
+        else:
+            width, height = clamp_window_size(
+                PREFERRED_WINDOW_SIZE[0], PREFERRED_WINDOW_SIZE[1],
+                avail[2], avail[3])
+            self.setGeometry(*centered_rect(width, height, avail))
+        if self.settings.value("window/maximized", False, type=bool):
+            self.setWindowState(self.windowState() | Qt.WindowMaximized)
+
+    def _save_window_geometry(self):
+        try:
+            self.settings.setValue("window/geometry", self.saveGeometry())
+            self.settings.setValue("window/maximized", self.isMaximized())
+            self.settings.sync()
+        except Exception:
+            pass
+
     def _load_history(self):
         try:
             with open(self.history_path, encoding="utf-8") as handle:
@@ -2109,18 +2328,21 @@ class PremiumXrayDownloader(QMainWindow):
     # -- setup -------------------------------------------------------------
 
     def apply_system_font(self):
-        # Load the bundled font; without this the app silently falls back to
-        # a system font on machines that do not have IRANSansMobile installed.
-        font_path = resource_path("IRANSansMobile.ttf")
-        family = "IRANSansMobile"
-        if os.path.isfile(font_path):
-            font_id = QFontDatabase.addApplicationFont(font_path)
-            families = QFontDatabase.applicationFontFamilies(font_id)
-            if families:
-                family = families[0]
+        # Bundled Vazirmatn in four real weights (Regular/Medium/SemiBold/
+        # Bold). The old Regular-only font forced Qt to synthesize fake
+        # bold, which rendered Persian text smeared and pixelated.
+        families = load_bundled_fonts()
+        family = "Vazirmatn" if "Vazirmatn" in families else (
+            families[0] if families else "Segoe UI")
         font = QFont(family, 10)
-        font.setFamilies([family, "Segoe UI", "sans-serif"])
+        font.setFamilies([family, "Segoe UI", "Tahoma", "sans-serif"])
         font.setStyleStrategy(QFont.PreferAntialias)
+        # Vertical-only hinting keeps Persian letterforms/joins intact
+        # (full hinting distorts them) while baselines stay aligned.
+        try:
+            font.setHintingPreference(QFont.PreferVerticalHinting)
+        except Exception:
+            pass
         QApplication.setFont(font)
 
     def _card(self):
@@ -2158,12 +2380,12 @@ class PremiumXrayDownloader(QMainWindow):
 
         # Header: title + history/settings/theme/language -------------------
         self.header_layout = QHBoxLayout()
-        self.header_layout.setSpacing(12)
+        self.header_layout.setSpacing(8)
         self.title_container = QWidget()
         self.title_container.setObjectName("PlainFrame")
         hero_layout = QHBoxLayout(self.title_container)
         hero_layout.setContentsMargins(0, 0, 0, 0)
-        hero_layout.setSpacing(14)
+        hero_layout.setSpacing(10)
         self.hero_logo = HeroLogo()
         hero_layout.addWidget(self.hero_logo, 0, Qt.AlignVCenter)
         title_text = QWidget()
@@ -2175,6 +2397,15 @@ class PremiumXrayDownloader(QMainWindow):
         self.title_lbl.setObjectName("HeaderTitle")
         self.subtitle_lbl = QLabel()
         self.subtitle_lbl.setObjectName("HeaderSubtitle")
+        # Let the title shrink/clip at narrow widths instead of pushing
+        # the top-bar buttons off-screen.
+        for _lbl in (self.title_lbl, self.subtitle_lbl):
+            _lbl.setMinimumWidth(0)
+            _lbl.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        title_text.setMinimumWidth(0)
+        self.title_container.setMinimumWidth(0)
+        self.title_container.setSizePolicy(
+            QSizePolicy.Expanding, QSizePolicy.Preferred)
         title_vbox.addWidget(self.title_lbl)
         title_vbox.addWidget(self.subtitle_lbl)
         hero_layout.addWidget(title_text, 0, Qt.AlignVCenter)
@@ -2733,13 +2964,13 @@ class PremiumXrayDownloader(QMainWindow):
         # Rebuild the header so title/controls sit on the correct side.
         while self.header_layout.count():
             self.header_layout.takeAt(0)
+        # Title container takes the stretch (its labels clip gracefully
+        # at narrow widths) so the buttons never get pushed off-screen.
         if self.current_lang == "fa":
             self.header_layout.addLayout(self.controls_layout)
-            self.header_layout.addStretch()
-            self.header_layout.addWidget(self.title_container)
+            self.header_layout.addWidget(self.title_container, 1)
         else:
-            self.header_layout.addWidget(self.title_container)
-            self.header_layout.addStretch()
+            self.header_layout.addWidget(self.title_container, 1)
             self.header_layout.addLayout(self.controls_layout)
         self.refresh_icons()
 
@@ -3461,8 +3692,7 @@ class PremiumXrayDownloader(QMainWindow):
             if not QSystemTrayIcon.isSystemTrayAvailable():
                 return
             if self._tray is None:
-                self._tray = QSystemTrayIcon(
-                    svg_icon(icons.YOUTUBE_SVG, "#ff0000", 32), self)
+                self._tray = QSystemTrayIcon(app_icon(), self)
                 self._tray.setToolTip(LANGUAGES[self.current_lang]["title"])
             ln = LANGUAGES[self.current_lang]
             if errors:
@@ -3499,14 +3729,18 @@ class PremiumXrayDownloader(QMainWindow):
             if answer != QMessageBox.Yes:
                 event.ignore()
                 return
+        self._save_window_geometry()
         self._save_settings()
         event.accept()
 
 
 if __name__ == "__main__":
+    configure_hidpi()
     app = QApplication(sys.argv)
     app.setOrganizationName(SETTINGS_ORG)
     app.setApplicationName(SETTINGS_APP)
+    app.setApplicationDisplayName("YouTube Downloader")
+    app.setWindowIcon(app_icon())
     window = PremiumXrayDownloader()
     window.show()
     sys.exit(app.exec())
