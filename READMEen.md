@@ -12,11 +12,16 @@
 ## ✨ Features
 
 - 🎨 **Stunning design** with professional dark and light themes
-- 🌍 **Fully bilingual** (Farsi + English) with smart right-click support
+- 🌍 **Fully bilingual** (Farsi + English) with smart RTL support
 - ⚡️ **Fast and smart download** with support for multiple simultaneous downloads
 - ⏰ **Precise scheduling** + **Advanced download queue**
-- 🎵 **High quality audio extraction** (up to 320kbps)
+- 🎵 **High quality audio extraction** (up to 320kbps) with cover art & track metadata embedded in the MP3
 - 📺 **Support 480p to 8K**
+- 👁 **Pre-download preview**: thumbnail, title, channel, duration, views and the qualities that actually exist, with approximate sizes
+- 💬 **Persian/English subtitles**, optionally embedded into the video
+- ✂️ **Trim a segment** and remove in-video sponsors with **SponsorBlock**
+- 📋 **Playlist item picker**, download history and finish notifications
+- ⚙️ **Settings**: proxy, cookies from browser, parallel downloads and speed limit; all choices are remembered
 
 ---
 
@@ -30,6 +35,11 @@
 | **⏰ Schedule** | Automatically start downloading at the desired time |
 | **⚙️ Smart Mode** | Automatically detect video or music |
 | **⏸️ Pause and Resume** | Smart Pause/Resume |
+| **👁 Preview** | Real qualities & approx. sizes before downloading |
+| **💬 Subtitles** | Persian/English, embedded or as a file |
+| **🎧 Music cover** | Artwork & tags inside the MP3 |
+| **✂️ Trim & SponsorBlock** | Only the part you want, no in-video sponsors |
+| **🕘 History** | Reopen previous files/folders |
 | **🌙 Dual Theme** | Beautiful Dark & ​​Light Mode |
 | **🛡 Console-Free** | Clean and Professional Windows Performance |
 
@@ -74,5 +84,13 @@
 
 ---
 
-### ❕ Note:
-- This project is written entirely in Ai
+### ❕ Notes:
+- This project is written entirely with AI
+- To download a whole playlist, paste the playlist link itself; a watch link that only carries `&list=` downloads just that one video.
+- Pause/resume and stop apply during transfer and between playlist items; the final FFmpeg merge/convert step cannot be paused. Stopping keeps the partial (`.part`) file and the next download resumes from it.
+- Keep `ffmpeg.exe` and `ffprobe.exe` next to the app (they are included in the release zip).
+- The preview needs network access; if it fails you can still download and pick quality manually. Shown sizes are approximate.
+- Subtitles download only when they exist for that video/language (manual or automatic captions); missing subtitles never break the main download.
+- Precise trimming can be slower because the cut points are re-encoded.
+- The app never reads or exports browser cookies itself; yt-dlp reads them directly from the browser. Close the browser first; on Windows Chrome/Edge may fail and Firefox is most reliable.
+- A proxy without a password is stored on this computer; a proxy with a password is kept only until the app closes and is never saved.
