@@ -27,8 +27,8 @@ jobs:
 
     - name: Build EXE with PyInstaller (Inject Icon and Font)
       run: |
-        # تزریق همزمان آیکون اختصاصی و فونت ایران‌سنس به داخل یک فایل واحد EXE
-        pyinstaller --noconsole --onefile --name YouTube-Downloader --icon=app_icon.ico --add-data "IRANSansMobile.ttf;." main.py
+        # تزریق آیکون اختصاصی، فونت وزیرمتن (۴ وزن) و آیکون پنجره به داخل EXE
+        pyinstaller --noconsole --onefile --name YouTube-Downloader --icon=app_icon.ico --add-data "assets/app_icon.png;assets" --add-data "assets/fonts;assets/fonts" main.py
 
     - name: Download and Extract FFmpeg (static BtbN build)
       run: |
